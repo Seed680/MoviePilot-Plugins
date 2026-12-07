@@ -81,7 +81,69 @@ def _is_superuser_conversation(message: Any, superuser: str | None) -> bool:
     return bool(username) and bool(superuser) and username == superuser
 
 
-def _extra_tokens(message: Any, scope: str, superuser: str | None) -> list[str]:
+def _describe_message(message: Any) -> str:
+    """
+    构造用于日志的消息摘要。
+
+    :param message: 待描述的通知消息
+    :return: 单行消息摘要文本
+    """
+    mtype = getattr(message, "mtype", None)
+    return (
+        f"mtype={getattr(mtype, 'value', mtype)} "
+        f"title={getattr(message, 'title', None)!r} "
+        f"channel={getattr(message, 'channel', None)} "
+        f"username={getattr(message, 'username', None)} "
+        f"userid={getattr(message, 'userid', None)}"
+    )
+
+
+def _describe_delivery(step: Any) -> str:
+    """
+    构造用于日志的投递摘要。
+
+    :param step: 宿主路由产出的投递步骤
+    :return: 单行投递摘要文本
+    """
+    message = getattr(step, "message", None)
+    targets = getattr(message, "targets", None)
+    return (
+        f"路由范围={getattr(message, 'notification_route_scope', None) or '原消息'} "
+        f"userid={getattr(message, 'userid', None)} "
+        f"immediately={getattr(step, 'immediately', None)} "
+        f"targets={dict(targets) if isinstance(targets, Mapping) else targets}"
+    )
+
+
+def _forward_steps(
+    steps: Generator[Any, Mapping[str, object] | None, None],
+    delivery_type: Any,
+) -> Generator[Any, Mapping[str, object] | None, None]:
+    """
+    转发宿主路由步骤，并对每次真实投递输出 INFO 日志。
+
+    用显式代理而非 `yield from`，以便在透传查询结果的同时观察宿主实际产出的投递。
+
+    :param steps: 宿主原路由状态机产生的步骤生成器
+    :param delivery_type: 宿主投递步骤类型
+    :return: 带日志透传的步骤生成器
+    """
+    payload: Mapping[str, object] | None = None
+    while True:
+        try:
+            step = steps.send(payload)
+        except StopIteration:
+            return
+        if isinstance(step, delivery_type):
+            logger.info(f"追加投递请求：{_describe_delivery(step)}")
+        payload = yield step
+
+
+def _plan_extra_tokens(
+    message: Any,
+    scope: str,
+    superuser: str | None,
+) -> tuple[list[str], list[str]]:
     """
     计算原会话回复之外仍需追加投递的路由令牌。
 
@@ -92,18 +154,26 @@ def _extra_tokens(message: Any, scope: str, superuser: str | None) -> list[str]:
     :param message: 待投递的通知消息
     :param scope: 宿主读取到的发送范围
     :param superuser: 宿主配置的超级管理员用户名
-    :return: 去重后的追加路由令牌列表
+    :return: 需要追加投递的令牌列表与每条跳过说明
     """
+    username = getattr(message, "username", None)
     admin_is_conversation_owner = _is_superuser_conversation(message, superuser)
     tokens: list[str] = []
+    skipped: list[str] = []
     for token in _scope_tokens(scope):
         if token == "user":
+            skipped.append("user 令牌：原会话回复已经覆盖该用户")
             continue
         if token == "admin" and admin_is_conversation_owner:
+            skipped.append(
+                f"admin 令牌：发起人 {username} 就是超级管理员，已由原会话回复覆盖"
+            )
             continue
-        if token not in tokens:
-            tokens.append(token)
-    return tokens
+        if token in tokens:
+            skipped.append(f"{token} 令牌：范围中重复出现")
+            continue
+        tokens.append(token)
+    return tokens, skipped
 
 
 def _detach_conversation(message: Any) -> Any:
@@ -142,24 +212,57 @@ def _build_patched_steps(messaging_module: Any, original: Any) -> Any | None:
         """
         在企业微信用户会话上叠加原会话回复与发送范围投递。
 
-        宿主已经产出路由范围时直接沿用，避免与宿主新实现重复投递。
+        宿主已经产出路由范围时直接沿用，避免与宿主新实现重复投递。拦截与否、
+        拦截原因与跳过追加的原因写入 DEBUG 日志，真正重发的请求写入 INFO 日志。
         """
-        if action is not None or not _is_wechat_conversation(message):
+        if action is not None:
+            logger.debug(
+                "未拦截：宿主已产出路由范围 "
+                f"action={action}，交回宿主分发（{_describe_message(message)}）"
+            )
+            yield from original(message, action=action, superuser=superuser)
+            return
+        if not _is_wechat_conversation(message):
+            logger.debug(
+                "未拦截：非企业微信用户会话，交回宿主直发"
+                f"（{_describe_message(message)}）"
+            )
             yield from original(message, action=action, superuser=superuser)
             return
         scope = _resolve_scope(message)
         if scope is None:
+            logger.debug(
+                "未拦截：读取发送范围失败，交回宿主直发"
+                f"（{_describe_message(message)}）"
+            )
             yield from original(message, action=action, superuser=superuser)
             return
+        logger.debug(
+            f"已拦截：企业微信用户会话，发送范围={scope}"
+            f"（{_describe_message(message)}）"
+        )
         # 原消息直接回到用户所在会话，保持微信交互的立即回复
+        logger.debug(
+            f"回复原会话：userid={getattr(message, 'userid', None)} immediately=True"
+        )
         yield delivery_type(message=message, immediately=True)
-        extra_tokens = _extra_tokens(message, scope, superuser)
+        extra_tokens, skipped_notes = _plan_extra_tokens(message, scope, superuser)
+        for note in skipped_notes:
+            logger.debug(f"跳过追加投递：{note}")
         if not extra_tokens:
+            logger.debug("没有需要追加投递的范围令牌，本次只回复原会话")
             return
-        yield from original(
-            _detach_conversation(message),
-            action=",".join(extra_tokens),
-            superuser=superuser,
+        logger.info(
+            f"按发送范围追加投递：发送范围={scope} "
+            f"令牌={','.join(extra_tokens)}（{_describe_message(message)}）"
+        )
+        yield from _forward_steps(
+            original(
+                _detach_conversation(message),
+                action=",".join(extra_tokens),
+                superuser=superuser,
+            ),
+            delivery_type,
         )
 
     return patched_steps
@@ -254,7 +357,7 @@ class WechatNotificationTargetFix(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/Seed680/MoviePilot-Plugins/main/icons/customplugin.png"
     # 插件版本
-    plugin_version = "1.0.1"
+    plugin_version = "1.0.2"
     # 插件作者
     plugin_author = "Seed680"
     # 作者主页
