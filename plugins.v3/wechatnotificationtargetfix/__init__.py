@@ -69,6 +69,43 @@ def _resolve_scope(message: Any) -> str | None:
         return None
 
 
+def _is_superuser_conversation(message: Any, superuser: str | None) -> bool:
+    """
+    判断企业微信会话消息的发起人是否就是超级管理员。
+
+    :param message: 待判断的通知消息
+    :param superuser: 宿主配置的超级管理员用户名
+    :return: 会话用户名与超级管理员一致时返回 True
+    """
+    username = getattr(message, "username", None)
+    return bool(username) and bool(superuser) and username == superuser
+
+
+def _extra_tokens(message: Any, scope: str, superuser: str | None) -> list[str]:
+    """
+    计算原会话回复之外仍需追加投递的路由令牌。
+
+    原会话已经投递过一次消息，因此 user 令牌不再重复投递；会话发起人本身
+    就是超级管理员时，admin 令牌同样指向该用户，按宿主 user 分支的去重规则
+    跳过，避免同一收件人收到双份消息。
+
+    :param message: 待投递的通知消息
+    :param scope: 宿主读取到的发送范围
+    :param superuser: 宿主配置的超级管理员用户名
+    :return: 去重后的追加路由令牌列表
+    """
+    admin_is_conversation_owner = _is_superuser_conversation(message, superuser)
+    tokens: list[str] = []
+    for token in _scope_tokens(scope):
+        if token == "user":
+            continue
+        if token == "admin" and admin_is_conversation_owner:
+            continue
+        if token not in tokens:
+            tokens.append(token)
+    return tokens
+
+
 def _detach_conversation(message: Any) -> Any:
     """
     复制消息并清除用户会话标识，使副本按收件人自己的渠道设置投递。
@@ -116,9 +153,7 @@ def _build_patched_steps(messaging_module: Any, original: Any) -> Any | None:
             return
         # 原消息直接回到用户所在会话，保持微信交互的立即回复
         yield delivery_type(message=message, immediately=True)
-        extra_tokens = [
-            token for token in _scope_tokens(scope) if token != "user"
-        ]
+        extra_tokens = _extra_tokens(message, scope, superuser)
         if not extra_tokens:
             return
         yield from original(
@@ -219,7 +254,7 @@ class WechatNotificationTargetFix(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/Seed680/MoviePilot-Plugins/main/icons/customplugin.png"
     # 插件版本
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     # 插件作者
     plugin_author = "Seed680"
     # 作者主页
