@@ -26,6 +26,8 @@ _PATCH_MARKER = "__wechat_notification_target_fix_original__"
 _MESSAGING_MODULE = "app.chain._messaging"
 # 宿主通知路由状态机函数名
 _ROUTE_STEPS_ATTR = "_notification_route_steps"
+# 企业微信渠道的用户级目标键
+_WECHAT_TARGET_KEY = "wechat_userid"
 
 
 def _is_wechat_conversation(message: Any) -> bool:
@@ -115,17 +117,37 @@ def _describe_delivery(step: Any) -> str:
     )
 
 
+def _wechat_recipient(message: Any) -> str | None:
+    """
+    读取投递消息在企业微信渠道的收件人。
+
+    :param message: 待投递的通知消息
+    :return: 解析出的微信收件人，未指定具体收件人时返回 None
+    """
+    targets = getattr(message, "targets", None)
+    if isinstance(targets, Mapping):
+        value = targets.get(_WECHAT_TARGET_KEY)
+        if value:
+            return str(value)
+    userid = getattr(message, "userid", None)
+    return str(userid) if userid else None
+
+
 def _forward_steps(
     steps: Generator[Any, Mapping[str, object] | None, None],
     delivery_type: Any,
+    conversation_userid: str | None = None,
 ) -> Generator[Any, Mapping[str, object] | None, None]:
     """
     转发宿主路由步骤，并对每次真实投递输出 INFO 日志。
 
-    用显式代理而非 `yield from`，以便在透传查询结果的同时观察宿主实际产出的投递。
+    用显式代理而非 `yield from`，以便在透传查询结果的同时观察宿主实际产出的投递；
+    当宿主解析出的微信收件人就是原会话发起人时，该副本只会在同一会话重复投递，
+    因此直接丢弃并记录 DEBUG 原因。
 
     :param steps: 宿主原路由状态机产生的步骤生成器
     :param delivery_type: 宿主投递步骤类型
+    :param conversation_userid: 原会话发起人的企业微信 userid
     :return: 带日志透传的步骤生成器
     """
     payload: Mapping[str, object] | None = None
@@ -134,7 +156,15 @@ def _forward_steps(
             step = steps.send(payload)
         except StopIteration:
             return
+        payload = None
         if isinstance(step, delivery_type):
+            recipient = _wechat_recipient(getattr(step, "message", None))
+            if conversation_userid and recipient == conversation_userid:
+                logger.debug(
+                    "跳过追加投递：解析到的微信收件人就是原会话发起人"
+                    f"（userid={recipient}，{_describe_delivery(step)}）"
+                )
+                continue
             logger.info(f"追加投递请求：{_describe_delivery(step)}")
         payload = yield step
 
@@ -252,10 +282,11 @@ def _build_patched_steps(messaging_module: Any, original: Any) -> Any | None:
         if not extra_tokens:
             logger.debug("没有需要追加投递的范围令牌，本次只回复原会话")
             return
-        logger.info(
-            f"按发送范围追加投递：发送范围={scope} "
+        logger.debug(
+            f"计划追加投递：发送范围={scope} "
             f"令牌={','.join(extra_tokens)}（{_describe_message(message)}）"
         )
+        conversation_userid = str(getattr(message, "userid", None) or "") or None
         yield from _forward_steps(
             original(
                 _detach_conversation(message),
@@ -263,6 +294,7 @@ def _build_patched_steps(messaging_module: Any, original: Any) -> Any | None:
                 superuser=superuser,
             ),
             delivery_type,
+            conversation_userid,
         )
 
     return patched_steps
@@ -357,7 +389,7 @@ class WechatNotificationTargetFix(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/Seed680/MoviePilot-Plugins/main/icons/customplugin.png"
     # 插件版本
-    plugin_version = "1.0.2"
+    plugin_version = "1.0.3"
     # 插件作者
     plugin_author = "Seed680"
     # 作者主页
