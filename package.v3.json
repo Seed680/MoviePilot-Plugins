@@ -316,7 +316,7 @@
         "description": "让企业微信渠道的用户消息也按通知发送范围追加管理员或全体投递。",
         "labels": "通知",
         "version": "1.0.4",
-        "system_version": ">=3.0.0",
+        "system_version": ">=3.3.2",
         "icon": "https://raw.githubusercontent.com/Seed680/MoviePilot-Plugins/main/icons/customplugin.png",
         "author": "Seed680",
         "level": 1,
