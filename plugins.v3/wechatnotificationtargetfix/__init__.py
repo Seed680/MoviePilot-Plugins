@@ -238,26 +238,38 @@ def _build_patched_steps(messaging_module: Any, original: Any) -> Any | None:
         *,
         action: str | None,
         superuser: str,
+        **host_options: object,
     ) -> Generator[Any, Mapping[str, object] | None, None]:
         """
         在企业微信用户会话上叠加原会话回复与发送范围投递。
 
         宿主已经产出路由范围时直接沿用，避免与宿主新实现重复投递。拦截与否、
         拦截原因与跳过追加的原因写入 DEBUG 日志，真正重发的请求写入 INFO 日志。
+        宿主新增的路由参数（如缺少用户时的回落策略）原样透传，不在此重复解释。
+
+        :param message: 待派发的通知消息
+        :param action: 宿主已解析出的发送范围，为 None 表示需要本插件接管
+        :param superuser: 超级管理员用户名
+        :param host_options: 宿主传给路由状态机的其余关键字参数
+        :return: 路由步骤生成器
         """
         if action is not None:
             logger.debug(
                 "未拦截：宿主已产出路由范围 "
                 f"action={action}，交回宿主分发（{_describe_message(message)}）"
             )
-            yield from original(message, action=action, superuser=superuser)
+            yield from original(
+                message, action=action, superuser=superuser, **host_options,
+            )
             return
         if not _is_wechat_conversation(message):
             logger.debug(
                 "未拦截：非企业微信用户会话，交回宿主直发"
                 f"（{_describe_message(message)}）"
             )
-            yield from original(message, action=action, superuser=superuser)
+            yield from original(
+                message, action=action, superuser=superuser, **host_options,
+            )
             return
         scope = _resolve_scope(message)
         if scope is None:
@@ -265,7 +277,9 @@ def _build_patched_steps(messaging_module: Any, original: Any) -> Any | None:
                 "未拦截：读取发送范围失败，交回宿主直发"
                 f"（{_describe_message(message)}）"
             )
-            yield from original(message, action=action, superuser=superuser)
+            yield from original(
+                message, action=action, superuser=superuser, **host_options,
+            )
             return
         logger.debug(
             f"已拦截：企业微信用户会话，发送范围={scope}"
@@ -292,6 +306,7 @@ def _build_patched_steps(messaging_module: Any, original: Any) -> Any | None:
                 _detach_conversation(message),
                 action=",".join(extra_tokens),
                 superuser=superuser,
+                **host_options,
             ),
             delivery_type,
             conversation_userid,
@@ -389,7 +404,7 @@ class WechatNotificationTargetFix(_PluginBase):
     # 插件图标
     plugin_icon = "https://raw.githubusercontent.com/Seed680/MoviePilot-Plugins/main/icons/customplugin.png"
     # 插件版本
-    plugin_version = "1.0.3"
+    plugin_version = "1.0.4"
     # 插件作者
     plugin_author = "Seed680"
     # 作者主页
